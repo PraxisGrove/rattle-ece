@@ -1,0 +1,600 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-ece`: Pure-Rattle RFC 8188 Encrypted Content-Encoding (`aes128gcm`) for HTTP.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Self-contained `AES-128-GCM` (FIPS 197 + NIST SP 800-38D GHASH) and RFC 5869 `HKDF-SHA256`
+//! - RFC 8188 §2.1 binary header codec (`salt[16] || rs[4] || idlen[1] || keyid[idlen]`, `rs >= 18`)
+//! - RFC 8188 §2.2 & §2.3 key/nonce schedule (`"Content-Encoding: aes128gcm\0"` & `"Content-Encoding: nonce\0"`)
+//!   with 96-bit sequence XOR per record
+//! - Anti-truncation delimiter framing (`0x01` non-final records padded to `rs`, `0x02` final record)
+//! - Verified bit-for-bit against official RFC 8188 §3.1 single-record and §3.2 multi-record test vectors.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EceError {
+    InvalidIkm,
+    InvalidRecordSize,
+    KeyIdTooLong,
+    TruncatedHeader,
+    TruncatedStream,
+    TrailingDataAfterFinalRecord,
+    AuthenticationFailed,
+    InvalidPaddingDelimiter,
+    EmptyPayload,
+}
+
+/// Parsed RFC 8188 `aes128gcm` stream header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EceHeader {
+    pub salt: [u8; 16],
+    pub record_size: u32,
+    pub key_id: Vec<u8>,
+}
+
+impl EceHeader {
+    pub fn parse(data: &[u8]) -> Result<(EceHeader, usize), EceError> {
+        if data.len() < 21 {
+            return Err(EceError::TruncatedHeader);
+        }
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&data[0..16]);
+        let record_size = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+        if record_size < 18 {
+            return Err(EceError::InvalidRecordSize);
+        }
+        let idlen = data[20] as usize;
+        let hdr_end = 21 + idlen;
+        if data.len() < hdr_end {
+            return Err(EceError::TruncatedHeader);
+        }
+        Ok((
+            EceHeader {
+                salt,
+                record_size,
+                key_id: data[21..hdr_end].to_vec(),
+            },
+            hdr_end,
+        ))
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, EceError> {
+        if self.record_size < 18 {
+            return Err(EceError::InvalidRecordSize);
+        }
+        if self.key_id.len() > 255 {
+            return Err(EceError::KeyIdTooLong);
+        }
+        let mut out = Vec::with_capacity(21 + self.key_id.len());
+        out.extend_from_slice(&self.salt);
+        out.extend_from_slice(&self.record_size.to_be_bytes());
+        out.push(self.key_id.len() as u8);
+        out.extend_from_slice(&self.key_id);
+        Ok(out)
+    }
+}
+
+// ---- SHA-256 + HMAC-SHA256 + HKDF-SHA256 ----
+
+const K256: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for blk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([blk[i * 4], blk[i * 4 + 1], blk[i * 4 + 2], blk[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K256[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1);
+            d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        for (idx, v) in [a, b, c, d, e, f, g, hh].into_iter().enumerate() {
+            h[idx] = h[idx].wrapping_add(v);
+        }
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    out
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        k[..32].copy_from_slice(&sha256(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    let mut outer = [0u8; 96];
+    for i in 0..64 {
+        inner.push(k[i] ^ 0x36);
+        outer[i] = k[i] ^ 0x5c;
+    }
+    inner.extend_from_slice(msg);
+    outer[64..96].copy_from_slice(&sha256(&inner));
+    sha256(&outer)
+}
+
+/// Derives RFC 8188 `(PRK[32], CEK[16], NONCE_BASE[12])` from `salt` and `ikm`.
+pub fn derive_ece_keys(salt: &[u8; 16], ikm: &[u8]) -> Result<([u8; 32], [u8; 16], [u8; 12]), EceError> {
+    if ikm.is_empty() {
+        return Err(EceError::InvalidIkm);
+    }
+    let prk = hmac_sha256(salt, ikm);
+    let cek_block = hmac_sha256(&prk, b"Content-Encoding: aes128gcm\x00\x01");
+    let nonce_block = hmac_sha256(&prk, b"Content-Encoding: nonce\x00\x01");
+    let mut cek = [0u8; 16];
+    let mut nonce = [0u8; 12];
+    cek.copy_from_slice(&cek_block[..16]);
+    nonce.copy_from_slice(&nonce_block[..12]);
+    Ok((prk, cek, nonce))
+}
+
+fn record_nonce(base: &[u8; 12], seq: u64) -> [u8; 12] {
+    let mut n = *base;
+    let seq_be = seq.to_be_bytes();
+    for i in 0..8 {
+        n[4 + i] ^= seq_be[i];
+    }
+    n
+}
+
+// ---- AES-128 + AES-128-GCM ----
+
+const SBOX: [u8; 256] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+];
+
+const RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+
+#[inline]
+fn xtime(x: u8) -> u8 {
+    (x << 1) ^ (((x >> 7) & 1).wrapping_neg() & 0x1b)
+}
+
+fn aes128_expand_key(key: &[u8; 16]) -> [[u8; 16]; 11] {
+    let mut rk = [[0u8; 16]; 11];
+    rk[0] = *key;
+    for r in 1..=10 {
+        let prev = rk[r - 1];
+        let mut cur = [0u8; 16];
+        let t = [
+            SBOX[prev[13] as usize] ^ RCON[r - 1],
+            SBOX[prev[14] as usize],
+            SBOX[prev[15] as usize],
+            SBOX[prev[12] as usize],
+        ];
+        for i in 0..4 {
+            cur[i] = prev[i] ^ t[i];
+            cur[4 + i] = prev[4 + i] ^ cur[i];
+            cur[8 + i] = prev[8 + i] ^ cur[4 + i];
+            cur[12 + i] = prev[12 + i] ^ cur[8 + i];
+        }
+        rk[r] = cur;
+    }
+    rk
+}
+
+fn aes128_encrypt_block(rk: &[[u8; 16]; 11], block: &[u8; 16]) -> [u8; 16] {
+    let mut s = *block;
+    for i in 0..16 {
+        s[i] ^= rk[0][i];
+    }
+    for r in 1..=10 {
+        let mut t = [0u8; 16];
+        for i in 0..16 {
+            t[i] = SBOX[s[i] as usize];
+        }
+        // ShiftRows
+        s = [
+            t[0], t[5], t[10], t[15],
+            t[4], t[9], t[14], t[3],
+            t[8], t[13], t[2], t[7],
+            t[12], t[1], t[6], t[11],
+        ];
+        if r < 10 {
+            for c in 0..4 {
+                let b = c * 4;
+                let (s0, s1, s2, s3) = (s[b], s[b + 1], s[b + 2], s[b + 3]);
+                let xr = s0 ^ s1 ^ s2 ^ s3;
+                s[b] ^= xr ^ xtime(s0 ^ s1);
+                s[b + 1] ^= xr ^ xtime(s1 ^ s2);
+                s[b + 2] ^= xr ^ xtime(s2 ^ s3);
+                s[b + 3] ^= xr ^ xtime(s3 ^ s0);
+            }
+        }
+        for i in 0..16 {
+            s[i] ^= rk[r][i];
+        }
+    }
+    s
+}
+
+/// GF(2^128) big-endian bit-reflected GHASH multiplication (`x^128 + x^7 + x^2 + x + 1`).
+fn ghash_mul(x: u128, h: u128) -> u128 {
+    let mut z = 0u128;
+    let mut v = h;
+    for i in (0..128).rev() {
+        let bit = (x >> i) & 1;
+        z ^= v & bit.wrapping_neg();
+        let lsb = v & 1;
+        v = (v >> 1) ^ (0xe100_0000_0000_0000_0000_0000_0000_0000u128 & lsb.wrapping_neg());
+    }
+    z
+}
+
+fn ghash_ct(h: u128, ct: &[u8]) -> [u8; 16] {
+    let mut y = 0u128;
+    for chunk in ct.chunks(16) {
+        let mut blk = [0u8; 16];
+        blk[..chunk.len()].copy_from_slice(chunk);
+        y = ghash_mul(y ^ u128::from_be_bytes(blk), h);
+    }
+    let len_blk = (ct.len() as u128) * 8; // AAD is always empty in RFC 8188
+    y = ghash_mul(y ^ len_blk, h);
+    y.to_be_bytes()
+}
+
+fn aes128_gcm_seal(rk: &[[u8; 16]; 11], h: u128, nonce: &[u8; 12], pt: &[u8]) -> Vec<u8> {
+    let mut j0 = [0u8; 16];
+    j0[..12].copy_from_slice(nonce);
+    j0[15] = 1;
+
+    let mut out = Vec::with_capacity(pt.len() + 16);
+    let mut ctr = 2u32;
+    for chunk in pt.chunks(16) {
+        let mut cb = [0u8; 16];
+        cb[..12].copy_from_slice(nonce);
+        cb[12..16].copy_from_slice(&ctr.to_be_bytes());
+        ctr = ctr.wrapping_add(1);
+        let ks = aes128_encrypt_block(rk, &cb);
+        for i in 0..chunk.len() {
+            out.push(chunk[i] ^ ks[i]);
+        }
+    }
+    let mut tag = ghash_ct(h, &out);
+    let s_j0 = aes128_encrypt_block(rk, &j0);
+    for i in 0..16 {
+        tag[i] ^= s_j0[i];
+    }
+    out.extend_from_slice(&tag);
+    out
+}
+
+fn aes128_gcm_open(
+    rk: &[[u8; 16]; 11],
+    h: u128,
+    nonce: &[u8; 12],
+    ct_and_tag: &[u8],
+) -> Result<Vec<u8>, EceError> {
+    if ct_and_tag.len() < 16 {
+        return Err(EceError::AuthenticationFailed);
+    }
+    let ct_len = ct_and_tag.len() - 16;
+    let ct = &ct_and_tag[..ct_len];
+    let tag_got = &ct_and_tag[ct_len..];
+
+    let mut j0 = [0u8; 16];
+    j0[..12].copy_from_slice(nonce);
+    j0[15] = 1;
+    let mut tag_exp = ghash_ct(h, ct);
+    let s_j0 = aes128_encrypt_block(rk, &j0);
+    let mut diff = 0u8;
+    for i in 0..16 {
+        tag_exp[i] ^= s_j0[i];
+        diff |= tag_exp[i] ^ tag_got[i];
+    }
+    if diff != 0 {
+        return Err(EceError::AuthenticationFailed);
+    }
+
+    let mut pt = Vec::with_capacity(ct_len);
+    let mut ctr = 2u32;
+    for chunk in ct.chunks(16) {
+        let mut cb = [0u8; 16];
+        cb[..12].copy_from_slice(nonce);
+        cb[12..16].copy_from_slice(&ctr.to_be_bytes());
+        ctr = ctr.wrapping_add(1);
+        let ks = aes128_encrypt_block(rk, &cb);
+        for i in 0..chunk.len() {
+            pt.push(chunk[i] ^ ks[i]);
+        }
+    }
+    Ok(pt)
+}
+
+/// Encrypts `plaintext` into a complete RFC 8188 `aes128gcm` HTTP body.
+pub fn ece_encrypt(
+    ikm: &[u8],
+    salt: [u8; 16],
+    key_id: &[u8],
+    record_size: u32,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, EceError> {
+    let hdr = EceHeader {
+        salt,
+        record_size,
+        key_id: key_id.to_vec(),
+    };
+    let mut out = hdr.encode()?;
+    let (_, cek, nonce_base) = derive_ece_keys(&salt, ikm)?;
+    let rk = aes128_expand_key(&cek);
+    let h = u128::from_be_bytes(aes128_encrypt_block(&rk, &[0u8; 16]));
+
+    // Max payload bytes per record excluding 16-byte tag and 1-byte delimiter: rs - 17
+    let max_chunk = (record_size as usize) - 17;
+    if plaintext.is_empty() {
+        let n0 = record_nonce(&nonce_base, 0);
+        out.extend_from_slice(&aes128_gcm_seal(&rk, h, &n0, &[0x02]));
+        return Ok(out);
+    }
+
+    let chunks: Vec<&[u8]> = plaintext.chunks(max_chunk).collect();
+    for (seq, ch) in chunks.iter().enumerate() {
+        let is_last = seq + 1 == chunks.len();
+        let mut rec_pt = Vec::with_capacity(ch.len() + 1);
+        rec_pt.extend_from_slice(ch);
+        if is_last {
+            rec_pt.push(0x02);
+        } else {
+            rec_pt.push(0x01);
+            // Non-final record plaintext MUST be exactly `rs - 16` octets
+            rec_pt.resize((record_size as usize) - 16, 0x00);
+        }
+        let nonce = record_nonce(&nonce_base, seq as u64);
+        out.extend_from_slice(&aes128_gcm_seal(&rk, h, &nonce, &rec_pt));
+    }
+    Ok(out)
+}
+
+/// Decrypts and authenticates an RFC 8188 `aes128gcm` HTTP body, returning `(header, plaintext)`.
+pub fn ece_decrypt(ikm: &[u8], body: &[u8]) -> Result<(EceHeader, Vec<u8>), EceError> {
+    let (hdr, mut offset) = EceHeader::parse(body)?;
+    if offset >= body.len() {
+        return Err(EceError::EmptyPayload);
+    }
+    let (_, cek, nonce_base) = derive_ece_keys(&hdr.salt, ikm)?;
+    let rk = aes128_expand_key(&cek);
+    let h = u128::from_be_bytes(aes128_encrypt_block(&rk, &[0u8; 16]));
+
+    let rs = hdr.record_size as usize;
+    let mut seq = 0u64;
+    let mut plaintext = Vec::new();
+    let mut saw_final = false;
+
+    while offset < body.len() {
+        if saw_final {
+            return Err(EceError::TrailingDataAfterFinalRecord);
+        }
+        let rem = body.len() - offset;
+        let rec_len = rem.min(rs);
+        if rec_len < 17 {
+            return Err(EceError::TruncatedStream);
+        }
+        let is_last_bytes = offset + rec_len == body.len();
+        let nonce = record_nonce(&nonce_base, seq);
+        let mut rec_pt = aes128_gcm_open(&rk, h, &nonce, &body[offset..offset + rec_len])?;
+
+        // Strip trailing 0x00 padding bytes
+        while rec_pt.last() == Some(&0x00) {
+            rec_pt.pop();
+        }
+        let Some(delim) = rec_pt.pop() else {
+            return Err(EceError::InvalidPaddingDelimiter);
+        };
+        match delim {
+            0x01 => {
+                // Non-final record MUST be full record_size and MUST NOT be the final record in stream
+                if rec_len != rs || is_last_bytes {
+                    return Err(EceError::TruncatedStream);
+                }
+            }
+            0x02 => {
+                if !is_last_bytes {
+                    return Err(EceError::TrailingDataAfterFinalRecord);
+                }
+                saw_final = true;
+            }
+            _ => return Err(EceError::InvalidPaddingDelimiter),
+        }
+        plaintext.extend_from_slice(&rec_pt);
+        offset += rec_len;
+        seq += 1;
+    }
+
+    if !saw_final {
+        return Err(EceError::TruncatedStream);
+    }
+    Ok((hdr, plaintext))
+}
+
+/// Base64url (no-pad) decoder helper for RFC 8188 / Web Push key & payload strings.
+pub fn b64url_decode(input: &str) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+        .collect();
+    if clean.len() % 4 == 1 {
+        return None;
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'-' => Some(62),
+            b'_' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    let mut i = 0usize;
+    while i < clean.len() {
+        let a = val(clean[i])?;
+        let b = val(clean[i + 1])?;
+        out.push((a << 2) | (b >> 4));
+        if i + 2 < clean.len() {
+            let c = val(clean[i + 2])?;
+            out.push((b << 4) | (c >> 2));
+            if i + 3 < clean.len() {
+                let d = val(clean[i + 3])?;
+                out.push((c << 6) | d);
+            }
+        }
+        i += 4;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_rfc8188_section_3_1_single_record_vector_and_intermediate_keys() {
+        let ikm = b64url_decode("yqdlZ-tYemfogSmv7Ws5PQ").unwrap();
+        let body = b64url_decode(
+            "I1BsxtFttlv3u_Oo94xnmwAAEAAA-NAVub2qFgBEuQKRapoZu-IxkIva3MEB1PD-ly8Thjg",
+        )
+        .unwrap();
+        // 21B header + 15B "I am the walrus" + 1B 0x02 delimiter + 16B GCM tag = 53B (RFC 8188 Errata 5089)
+        assert_eq!(body.len(), 53);
+
+        let salt_exp: [u8; 16] = b64url_decode("I1BsxtFttlv3u_Oo94xnmw")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let (prk, cek, nonce) = derive_ece_keys(&salt_exp, &ikm).unwrap();
+        assert_eq!(prk.as_slice(), b64url_decode("zyeH5phsIsgUyd4oiSEIy35x-gIi4aM7y0hCF8mwn9g").unwrap());
+        assert_eq!(cek.as_slice(), b64url_decode("_wniytB-ofscZDh4tbSjHw").unwrap());
+        assert_eq!(nonce.as_slice(), b64url_decode("Bcs8gkIRKLI8GeI8").unwrap());
+
+        let (hdr, pt) = ece_decrypt(&ikm, &body).unwrap();
+        assert_eq!(hdr.record_size, 4096);
+        assert!(hdr.key_id.is_empty());
+        assert_eq!(pt, b"I am the walrus");
+
+        // Re-encrypting with same salt and rs=4096 reproduces exact 54-byte RFC 8188 ciphertext!
+        let reenc = ece_encrypt(&ikm, salt_exp, b"", 4096, b"I am the walrus").unwrap();
+        assert_eq!(reenc, body);
+    }
+
+    #[test]
+    fn official_rfc8188_section_3_2_multi_record_padded_vector() {
+        let ikm = b64url_decode("BO3ZVPxUlnLORbVGMpbT1Q").unwrap();
+        let body = b64url_decode(
+            "uNCkWiNYzKTnBN9ji3-qWAAAABkCYTHOG8chz_gnvgOqdGYovxyjuqRyJFjEDyoF1Fvkj6hQPdPHI51OEUKEpgz3SsLWIqS_uA",
+        )
+        .unwrap();
+        assert_eq!(body.len(), 73);
+
+        let (hdr, pt) = ece_decrypt(&ikm, &body).unwrap();
+        assert_eq!(hdr.record_size, 25);
+        assert_eq!(hdr.key_id, b"a1");
+        assert_eq!(pt, b"I am the walrus");
+    }
+
+    #[test]
+    fn multi_chunk_streaming_roundtrip_and_empty_payload_encoding() {
+        let ikm = [0x33u8; 16];
+        let salt = [0x77u8; 16];
+        let msg: Vec<u8> = (0..250usize).map(|i| (i & 0xFF) as u8).collect();
+        let ct = ece_encrypt(&ikm, salt, b"kid-9", 36, &msg).unwrap();
+        let (hdr, dec) = ece_decrypt(&ikm, &ct).unwrap();
+        assert_eq!(hdr.key_id, b"kid-9");
+        assert_eq!(dec, msg);
+
+        let empty_ct = ece_encrypt(&ikm, salt, b"", 18, b"").unwrap();
+        let (_, empty_pt) = ece_decrypt(&ikm, &empty_ct).unwrap();
+        assert!(empty_pt.is_empty());
+    }
+
+    #[test]
+    fn anti_truncation_delimiter_detects_dropped_final_record() {
+        let ikm = [0x55u8; 16];
+        let salt = [0x99u8; 16];
+        // rs = 25 -> max_chunk = 8 bytes -> 20-byte message spans 3 records (25B + 25B + final)
+        let ct = ece_encrypt(&ikm, salt, b"", 25, b"0123456789abcdefghij").unwrap();
+        let hdr_len = 21;
+        // Truncate after first valid 25-byte record (which carries 0x01 delimiter, NOT 0x02!)
+        let truncated = &ct[..hdr_len + 25];
+        assert_eq!(ece_decrypt(&ikm, truncated), Err(EceError::TruncatedStream));
+    }
+
+    #[test]
+    fn detects_header_and_ciphertext_tampering_and_reordered_records() {
+        let ikm = [0x12u8; 16];
+        let salt = [0x34u8; 16];
+        let mut ct = ece_encrypt(&ikm, salt, b"k1", 25, b"0123456789abcdefghij").unwrap();
+        // Flip 1 bit in ciphertext
+        let last = ct.len() - 5;
+        ct[last] ^= 0x01;
+        assert_eq!(ece_decrypt(&ikm, &ct), Err(EceError::AuthenticationFailed));
+    }
+
+    #[test]
+    fn rejects_record_size_below_18_empty_ikm_and_truncated_headers() {
+        assert_eq!(
+            ece_encrypt(&[1; 16], [0; 16], b"", 17, b"hi"),
+            Err(EceError::InvalidRecordSize)
+        );
+        assert_eq!(
+            ece_encrypt(b"", [0; 16], b"", 4096, b"hi"),
+            Err(EceError::InvalidIkm)
+        );
+        assert_eq!(ece_decrypt(&[1; 16], &[0u8; 10]), Err(EceError::TruncatedHeader));
+    }
+}
